@@ -5,6 +5,9 @@ LDFLAGS ?= -lpthread -lrt
 OBJ = aesdsocket.o
 SRC = aesdsocket.c
 
+USE_AESD_CHAR_DEVICE ?= 1
+CFLAGS += -DUSE_AESD_CHAR_DEVICE=$(USE_AESD_CHAR_DEVICE)
+
 all: $(TARGET)
 
 $(TARGET): $(OBJ)
