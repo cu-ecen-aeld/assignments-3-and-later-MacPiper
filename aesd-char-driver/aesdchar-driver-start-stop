@@ -1,0 +1,17 @@
+#! /bin/sh
+
+case "$1" in
+    start)
+        echo "Loading aesdchar driver and create device node /dev/aesdchar"
+        aesdchar_load
+        ;;
+    stop)
+        echo "Unloading aesdchar driver and remove device node /dev/aesdchar"
+        aesdchar_unload
+        ;;
+    *)
+        echo "Usage: $0 {start|stop}"
+    exit 1
+esac
+
+exit 0
