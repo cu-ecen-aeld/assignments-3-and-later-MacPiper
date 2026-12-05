@@ -17,6 +17,7 @@
 #include <linux/types.h>
 #include <linux/cdev.h>
 #include <linux/fs.h> // file_operations
+#include <linux/limits.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include "aesdchar.h"
@@ -112,6 +113,7 @@ ssize_t aesd_write(struct file *filp, const char __user *buf, size_t count,
     /* Holds the old partial line plus this write, before it is committed. */
     char *new_buffer = NULL;
     size_t new_size;
+    loff_t new_pos;
     /* Allocation failures are reported unless a later operation succeeds. */
     ssize_t retval = -ENOMEM;
 
@@ -140,6 +142,16 @@ ssize_t aesd_write(struct file *filp, const char __user *buf, size_t count,
         retval = -ERESTARTSYS;
         goto out;
     }
+    /* Reject an unrepresentable or overflowing position before changing the
+     * shared buffer, so an error cannot be returned after appending the data.
+     */
+    if (count > (size_t)S64_MAX ||
+        *f_pos > S64_MAX - (loff_t)count) {
+        retval = -EOVERFLOW;
+        goto unlock;
+    }
+    new_pos = *f_pos + (loff_t)count;
+
     working = dev->working_buffer_entry;
     if (!working) {
         /* No partial line exists yet; allocate an empty entry to accumulate
@@ -237,14 +249,33 @@ unlock:
 out:
     /* input is temporary for every path after it was allocated. */
     kfree(input);
+    if (retval > 0)
+        *f_pos = new_pos;
     return retval;
 }
+
+loff_t aesd_llseek(struct file *filp, loff_t offset, int whence)
+{
+    struct aesd_dev *dev = filp->private_data;
+    loff_t size;
+    loff_t ret;
+
+    if (mutex_lock_interruptible(&dev->lock))
+        return -ERESTARTSYS;
+
+    size = aesd_circular_buffer_get_size(&dev->circular_buffer);
+    ret = fixed_size_llseek(filp, offset, whence, size);
+    mutex_unlock(&dev->lock);
+    return ret;
+}
+
 struct file_operations aesd_fops = {
     .owner =    THIS_MODULE,
     .read =     aesd_read,
     .write =    aesd_write,
     .open =     aesd_open,
     .release =  aesd_release,
+    .llseek =    aesd_llseek,
 };
 
 static int aesd_setup_cdev(struct aesd_dev *dev)
