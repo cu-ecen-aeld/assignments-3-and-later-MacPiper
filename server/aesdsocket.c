@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -27,6 +28,7 @@
 #endif
 
 #if USE_AESD_CHAR_DEVICE
+#include "../aesd-char-driver/aesd_ioctl.h"
 #define AESDSOCKET_DATA_FILE "/dev/aesdchar"
 #else
 #define AESDSOCKET_DATA_FILE "/var/tmp/aesdsocketdata"
@@ -164,176 +166,181 @@ void registerSignalHandlers() {
     }
 }
 
-static void connectionThreadCleanup(connectionList_t *parameters, char *msgBuffer) {
-    close(parameters->connFd);
-    free(msgBuffer);
-    atomic_store(&parameters->connectionClosed, true);
+#if USE_AESD_CHAR_DEVICE
+enum seekCommandResult {
+    NOT_SEEK_COMMAND,
+    VALID_SEEK_COMMAND,
+    SEEK_COMMAND_OUT_OF_RANGE
+};
+
+static enum seekCommandResult parseSeekCommand(const char *message, size_t length,
+                                              struct aesd_seekto *seekto) {
+    static const char prefix[] = "AESDCHAR_IOCSEEKTO:";
+    const char *field;
+    char *end;
+
+    if (length <= sizeof(prefix) - 1 || memcmp(message, prefix, sizeof(prefix) - 1))
+        return NOT_SEEK_COMMAND;
+
+    field = message + sizeof(prefix) - 1;
+    if (*field < '0' || *field > '9')
+        return NOT_SEEK_COMMAND;
+
+    errno = 0;
+    unsigned long long command = strtoull(field, &end, 10);
+    bool commandOutOfRange = errno == ERANGE || command > UINT32_MAX;
+    if (*end != ',')
+        return NOT_SEEK_COMMAND;
+
+    field = end + 1;
+    if (*field < '0' || *field > '9')
+        return NOT_SEEK_COMMAND;
+
+    errno = 0;
+    unsigned long long offset = strtoull(field, &end, 10);
+    if (end != message + length - 1 || *end != '\n')
+        return NOT_SEEK_COMMAND;
+    if (commandOutOfRange || errno == ERANGE || offset > UINT32_MAX)
+        return SEEK_COMMAND_OUT_OF_RANGE;
+
+    seekto->write_cmd = command;
+    seekto->write_cmd_offset = offset;
+    return VALID_SEEK_COMMAND;
+}
+#endif
+
+static bool sendFileContents(int fd, int connFd) {
+    char response[RECEIVE_BUFFER_LEN];
+    ssize_t bytesRead;
+
+    while ((bytesRead = read(fd, response, sizeof(response))) > 0) {
+        ssize_t bytesSent = 0;
+        while (bytesSent < bytesRead) {
+            ssize_t sent = send(connFd, response + bytesSent, bytesRead - bytesSent,
+                                MSG_NOSIGNAL);
+            if (sent <= 0) {
+                syslog(LOG_ERR, "Problem with send: %s", strerror(errno));
+                return false;
+            }
+            bytesSent += sent;
+        }
+    }
+
+    if (bytesRead < 0) {
+        syslog(LOG_ERR, "Problem with reading from file: %s", strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+static bool handleMessage(int connFd, const char *message, size_t length) {
+    bool success = false;
+#if USE_AESD_CHAR_DEVICE
+    struct aesd_seekto seekto;
+    enum seekCommandResult seekCommand = parseSeekCommand(message, length, &seekto);
+
+    if (seekCommand == SEEK_COMMAND_OUT_OF_RANGE) {
+        syslog(LOG_ERR, "Seek command fields must fit in uint32_t");
+        return false;
+    }
+#endif
+
+    int result = pthread_mutex_lock(&tmpFile.mutex);
+    if (result != 0) {
+        syslog(LOG_ERR, "Problem with acquiring mutex for file access: %s", strerror(result));
+        return false;
+    }
+
+#if USE_AESD_CHAR_DEVICE
+    int fd = open(AESDSOCKET_DATA_FILE, O_RDWR);
+    if (fd < 0) {
+        syslog(LOG_ERR, "Problem with opening file: %s", strerror(errno));
+        goto out;
+    }
+
+    if (seekCommand == VALID_SEEK_COMMAND) {
+        if (ioctl(fd, AESDCHAR_IOCSEEKTO, &seekto) < 0) {
+            syslog(LOG_ERR, "Problem with AESDCHAR_IOCSEEKTO: %s", strerror(errno));
+            goto out;
+        }
+        success = sendFileContents(fd, connFd);
+        goto out;
+    }
+#else
+    int fd = tmpFile.fd;
+#endif
+
+    size_t bytesWritten = 0;
+    while (bytesWritten < length) {
+        ssize_t written = write(fd, message + bytesWritten, length - bytesWritten);
+        if (written <= 0) {
+            syslog(LOG_ERR, "Problem with writing to file: %s", strerror(errno));
+            goto out;
+        }
+        bytesWritten += written;
+    }
+
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        syslog(LOG_ERR, "Problem with seeking to beginning of file: %s", strerror(errno));
+        goto out;
+    }
+    success = sendFileContents(fd, connFd);
+
+out:
+#if USE_AESD_CHAR_DEVICE
+    if (fd >= 0)
+        close(fd);
+#endif
+    result = pthread_mutex_unlock(&tmpFile.mutex);
+    if (result != 0) {
+        syslog(LOG_ERR, "Problem with releasing mutex for file access: %s", strerror(result));
+        return false;
+    }
+    return success;
 }
 
 /**
  * Handles a single client connection in a separate thread
  */
 static void *connectionThread(void *arg) {
-    char *msgBuffer = NULL;
-    size_t msgBufferLen, msgBufferPos;
-    ssize_t noOfBytesReceived;
-    char recBuf[RECEIVE_BUFFER_LEN];
-    bool discardMessage = false;
-    int result;
-
-    connectionList_t *parameters = (connectionList_t *)arg;
+    connectionList_t *parameters = arg;
     int connFd = parameters->connFd;
-    
+    FILE *stream = NULL;
+    char *message = NULL;
+    size_t capacity = 0;
+    ssize_t length;
     char ipAddr[INET6_ADDRSTRLEN];
-    if (getPrintableAddressFromSockaddrStorage(&parameters->connAddr, ipAddr, sizeof(ipAddr))) {
-        syslog(LOG_DEBUG, "Accepted connection from %s",ipAddr);
-    } else {
-        syslog(LOG_ERR, "Problem with extracting IP Adress: %s\n", strerror(errno));
-        connectionThreadCleanup(parameters, msgBuffer);
-        return arg;
+
+    if (!getPrintableAddressFromSockaddrStorage(&parameters->connAddr, ipAddr, sizeof(ipAddr))) {
+        syslog(LOG_ERR, "Problem with extracting IP address: %s", strerror(errno));
+        goto out;
+    }
+    syslog(LOG_DEBUG, "Accepted connection from %s", ipAddr);
+
+    stream = fdopen(connFd, "r");
+    if (stream == NULL) {
+        syslog(LOG_ERR, "Problem with opening socket stream: %s", strerror(errno));
+        goto out;
     }
 
-    // Receive data until newline is received or the connection is closed
-
-    void *temp = (char *)malloc(RECEIVE_BUFFER_LEN);
-    if (temp != NULL) {
-        msgBuffer = temp;
-        msgBufferLen = RECEIVE_BUFFER_LEN;
-    } else {
-        syslog(LOG_ERR, "Problem with allocating memory for message buffer: %s", strerror(errno));
-        connectionThreadCleanup(parameters, msgBuffer);
-        return arg;
-    }    
-    msgBufferPos = 0;
-    while((noOfBytesReceived = recv(connFd, recBuf, RECEIVE_BUFFER_LEN, 0))) {
-        if (noOfBytesReceived == -1) {
-            syslog(LOG_ERR, "Problem with recv: %s\n", strerror(errno));
-            connectionThreadCleanup(parameters, msgBuffer);
-            return arg;
-        }
-        if (!discardMessage) {
-            if (msgBufferLen < msgBufferPos + noOfBytesReceived + 1) {
-                size_t newBufferLen = msgBufferLen + RECEIVE_BUFFER_LEN;
-                void *temp = realloc(msgBuffer, newBufferLen);
-
-                if (temp != NULL) {
-                    msgBuffer = temp;
-                    msgBufferLen = newBufferLen;
-                } else {
-                    syslog(LOG_ERR, "Problem with realloc: %s", strerror(errno));
-                    discardMessage = true;
-                }
-            }
-        }
-        if (!discardMessage) {
-            strncpy(&msgBuffer[msgBufferPos], recBuf, noOfBytesReceived);
-            msgBufferPos += noOfBytesReceived;
-            msgBuffer[msgBufferPos] = '\0';
-            if (strrchr(msgBuffer,'\n')) {
-                msgBufferPos = 0; // no need to shrink buffer
-                // Write message
-                result = pthread_mutex_lock(&tmpFile.mutex);
-                if (result != 0) {
-                    syslog(LOG_ERR, "Problem with aquiring mutex to write to file to file\n%s\n", strerror(result));
-                    connectionThreadCleanup(parameters, msgBuffer);
-                    return arg;
-                }
-#if USE_AESD_CHAR_DEVICE
-                tmpFile.fd = open(AESDSOCKET_DATA_FILE, O_RDWR);
-                if (tmpFile.fd == -1) {
-                    syslog(LOG_ERR, "Problem with open file: %s\n", strerror(errno));
-                    pthread_mutex_unlock(&tmpFile.mutex);
-                    connectionThreadCleanup(parameters, msgBuffer);
-                    return arg;
-                }
-#endif
-                // Handle write same way as send() in connectionThread to ensure all bytes are written
-                ssize_t bytesToWrite = strlen(msgBuffer);
-                ssize_t bytesWritten = 0;
-                while (bytesWritten < bytesToWrite) {
-                    ssize_t written = write(tmpFile.fd, msgBuffer + bytesWritten, bytesToWrite - bytesWritten);
-                    if (written == -1) {
-                        syslog(LOG_ERR, "Problem with writing to file: %s", strerror(errno));
-#if USE_AESD_CHAR_DEVICE
-                        close(tmpFile.fd);
-#endif                        
-                        pthread_mutex_unlock(&tmpFile.mutex);
-                        connectionThreadCleanup(parameters, msgBuffer);
-                        return arg;
-                    }
-                    bytesWritten += written;
-                }
-#if USE_AESD_CHAR_DEVICE
-                close(tmpFile.fd);
-                tmpFile.fd = open(AESDSOCKET_DATA_FILE, O_RDWR);
-                if (tmpFile.fd == -1) {
-                    syslog(LOG_ERR, "Problem with reopening file: %s\n", strerror(errno));
-                    pthread_mutex_unlock(&tmpFile.mutex);
-                    connectionThreadCleanup(parameters, msgBuffer);
-                    return arg;
-                }
-#endif
-                // Read whole file contents and transmit
-#if !USE_AESD_CHAR_DEVICE                    
-                result = lseek(tmpFile.fd, 0, SEEK_SET);
-                if (result == -1) {
-                    syslog(LOG_ERR, "Problem with seeking to beginning of file: %s", strerror(errno));
-                    pthread_mutex_unlock(&tmpFile.mutex);
-                    connectionThreadCleanup(parameters, msgBuffer);
-                    return arg;
-                }
-#endif                                    
-                while((result = read(tmpFile.fd, msgBuffer, msgBufferLen)) > 0) {
-                    ssize_t bytesToSend = result;
-                    ssize_t bytesSent = 0;
-                    while (bytesSent < bytesToSend) {
-                        ssize_t sent = send(connFd,
-                                            msgBuffer + bytesSent,
-                                            bytesToSend - bytesSent,
-                                            MSG_NOSIGNAL);
-
-                        if (sent == -1) {
-                            syslog(LOG_ERR, "Problem with send: %s", strerror(errno));
-#if USE_AESD_CHAR_DEVICE                            
-                            close(tmpFile.fd);
-#endif                            
-                            pthread_mutex_unlock(&tmpFile.mutex);
-                            connectionThreadCleanup(parameters, msgBuffer);
-                            return arg;
-                        }
-
-                        bytesSent += sent;
-                    }
-                }
-#if USE_AESD_CHAR_DEVICE
-                close(tmpFile.fd);
-#endif                
-                if (result == -1) {
-                    syslog(LOG_ERR, "Problem with reading from file: %s", strerror(errno));
-                    pthread_mutex_unlock(&tmpFile.mutex);
-                    connectionThreadCleanup(parameters, msgBuffer);
-                    return arg;
-                }
-                result = pthread_mutex_unlock(&tmpFile.mutex);
-                if (result != 0) {
-                    syslog(LOG_ERR, "Problem with releasing mutex for tmp-file access: %s", strerror(result));
-                    connectionThreadCleanup(parameters, msgBuffer);
-                    return arg;
-                }
-
-            }
-        } else { // discardMessage==true
-            if (memchr(recBuf,'\n',(size_t)noOfBytesReceived)) {
-                syslog(LOG_DEBUG, "Message completed but discarded due to size");
-                msgBufferPos = 0; // no need to shrink buffer
-                discardMessage = false;
-            }
-        }
-
+    while ((length = getline(&message, &capacity, stream)) >= 0) {
+        if (length == 0 || message[length - 1] != '\n')
+            break;
+        if (!handleMessage(connFd, message, length))
+            break;
     }
+    if (ferror(stream))
+        syslog(LOG_ERR, "Problem with reading from socket: %s", strerror(errno));
 
     syslog(LOG_DEBUG, "Closed connection from %s", ipAddr);
-    connectionThreadCleanup(parameters, msgBuffer);
+
+out:
+    if (stream != NULL)
+        fclose(stream);
+    else
+        close(connFd);
+    free(message);
+    atomic_store(&parameters->connectionClosed, true);
     return arg;
 }
 

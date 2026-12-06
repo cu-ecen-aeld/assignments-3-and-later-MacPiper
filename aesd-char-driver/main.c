@@ -20,6 +20,7 @@
 #include <linux/limits.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include "aesd_ioctl.h"
 #include "aesdchar.h"
 int aesd_major =   0; // use dynamic major
 int aesd_minor =   0;
@@ -269,6 +270,42 @@ loff_t aesd_llseek(struct file *filp, loff_t offset, int whence)
     return ret;
 }
 
+static int aesd_adjust_file_offset(struct file *filp, unsigned int write_cmd,
+        unsigned int write_cmd_offset)
+{
+    struct aesd_dev *dev = filp->private_data;
+    loff_t target_fpos;
+
+    if (mutex_lock_interruptible(&dev->lock))
+        return -ERESTARTSYS;
+
+    target_fpos = aesd_circular_buffer_get_fpos(&dev->circular_buffer, write_cmd,
+            write_cmd_offset);
+    if (target_fpos >= 0)
+        filp->f_pos = target_fpos;
+    mutex_unlock(&dev->lock);
+    return target_fpos < 0 ? -EINVAL : 0;
+}
+
+long aesd_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+    switch(cmd) {
+        case AESDCHAR_IOCSEEKTO:
+            {
+                struct aesd_seekto seekto;
+                if (copy_from_user(&seekto, (const void __user *)arg, sizeof(seekto))) {
+                    return -EFAULT;
+                } else {
+                    return aesd_adjust_file_offset(filp, seekto.write_cmd, seekto.write_cmd_offset);
+                }
+            }
+            break;
+        default:
+            return -ENOTTY;
+    }
+}
+
+
 struct file_operations aesd_fops = {
     .owner =    THIS_MODULE,
     .read =     aesd_read,
@@ -276,6 +313,7 @@ struct file_operations aesd_fops = {
     .open =     aesd_open,
     .release =  aesd_release,
     .llseek =    aesd_llseek,
+    .unlocked_ioctl = aesd_ioctl,
 };
 
 static int aesd_setup_cdev(struct aesd_dev *dev)

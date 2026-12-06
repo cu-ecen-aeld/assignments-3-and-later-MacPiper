@@ -51,15 +51,61 @@ struct aesd_circular_buffer
     bool full;
 };
 
+/**
+ * Find the entry containing a byte in the stream ordered from oldest to newest.
+ * The caller handles locking.
+ *
+ * @param buffer Circular buffer to search.
+ * @param char_offset Zero-based byte offset from the start of the stream.
+ * @param[out] entry_offset_byte_rtn Zero-based offset within the matching entry.
+ *                                  Set only when a match is found.
+ * @return Pointer to the matching entry, or NULL if the offset is outside
+ *         the stream.
+ */
 extern struct aesd_buffer_entry *aesd_circular_buffer_find_entry_offset_for_fpos(struct aesd_circular_buffer *buffer,
             size_t char_offset, size_t *entry_offset_byte_rtn );
 
+/**
+ * Append a copy of the entry descriptor, replacing the oldest entry if full.
+ * Keep the referenced data valid while it is stored in the buffer. The caller
+ * handles locking.
+ *
+ * @param buffer Circular buffer to update.
+ * @param add_entry Entry descriptor to copy.
+ * @return Data pointer from the overwritten entry, or NULL if no entry was
+ *         overwritten.
+ */
 extern const char *aesd_circular_buffer_add_entry(struct aesd_circular_buffer *buffer, const struct aesd_buffer_entry *add_entry);
 
-/* Return the total bytes in the buffer. The caller handles locking. */
+/**
+ * Get the total number of bytes stored in the circular buffer.
+ * The caller handles locking.
+ *
+ * @param buffer Circular buffer to measure.
+ * @return Sum of the stored entry sizes in bytes.
+ */
 extern size_t aesd_circular_buffer_get_size(const struct aesd_circular_buffer *buffer);
 
+/**
+ * Initialize the circular buffer to an empty state.
+ * If reinitializing a buffer, release any owned entry data before this call.
+ *
+ * @param buffer Circular buffer to initialize.
+ */
 extern void aesd_circular_buffer_init(struct aesd_circular_buffer *buffer);
+
+/**
+ * Convert an entry index and a byte offset within that entry to a stream offset.
+ * The caller handles locking.
+ *
+ * @param buffer Circular buffer to search.
+ * @param entry_offset Zero-based index relative to the oldest completed entry.
+ * @param byte_offset Zero-based offset within the entry, less than its size.
+ * @return Zero-based byte position in the stream, or -1 if the entry or byte
+ *         offset is out of range.
+ */
+extern int64_t aesd_circular_buffer_get_fpos(const struct aesd_circular_buffer *buffer,
+        unsigned int entry_offset, unsigned int byte_offset);
 
 /**
  * Create a for loop to iterate over each member of the circular buffer.

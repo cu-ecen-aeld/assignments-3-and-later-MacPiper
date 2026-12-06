@@ -13,6 +13,10 @@ all: $(TARGET)
 $(TARGET): $(OBJ)
 	$(CC) $(CFLAGS) $(OBJ) -o $(TARGET) $(LDFLAGS)
 
+ifeq ($(USE_AESD_CHAR_DEVICE),1)
+aesdsocket.o: ../aesd-char-driver/aesd_ioctl.h
+endif
+
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@ $(INCLUDES)
 
